@@ -227,6 +227,8 @@ def resolve_key(configured, request):
         configured["account"],
         configured["keyId"],
     )
+    if body["resource"] != expected:
+        return _skip("keypolicy", "key")
     state = dict(configured)
     state.update(
         {
@@ -264,8 +266,6 @@ def _condition_value(key, body):
 
 def _condition_match(condition, body):
     for key, rule in condition.items():
-        if key == "kms:ViaService":
-            continue
         value = _condition_value(key, body)
         if value is None or value not in rule["values"]:
             return False
@@ -285,12 +285,19 @@ def eval_key_policy(keyed, request):
     if keyed.get("state") != "keyed":
         return keyed
     body = _request(request)
+    for statement in keyed["statements"]:
+        if statement["effect"] != "Deny":
+            continue
+        if _statement_hit(statement, body):
+            return _skip("keypolicy", "deny")
     allowed = False
     for statement in keyed["statements"]:
         if statement["effect"] != "Allow":
             continue
         if not _statement_hit(statement, body):
             continue
+        if "*" in statement["principal"]:
+            return _skip("keypolicy", "public")
         allowed = True
     state = dict(keyed)
     state.update(
@@ -305,7 +312,7 @@ def eval_key_policy(keyed, request):
 
 
 def _grantee_match(grantee, principal):
-    return principal.startswith(grantee)
+    return grantee == principal
 
 
 def match_grant(policy_ok, request):
@@ -327,6 +334,10 @@ def match_grant(policy_ok, request):
     for grant in policy_ok["grants"]:
         if not _grantee_match(grant["grantee"], body["principal"]):
             continue
+        if body["operation"] not in grant["operations"]:
+            continue
+        if any(body["context"].get(key) != value for key, value in grant["constraints"].items()):
+            continue
         state = dict(policy_ok)
         state.update(
             {
@@ -347,9 +358,9 @@ def check_key_state(grant_ok, request):
     body = _request(request)
     if body["operation"] in CRYPTO:
         if grant_ok["keyState"] != "Enabled":
-            pass
+            return _skip("state", "state")
         if grant_ok["keyUsage"] != "ENCRYPT_DECRYPT":
-            pass
+            return _skip("state", "state")
     state = dict(grant_ok)
     state.update({"state": "state_ok", "stage": "state", "stages": list(STAGES[:4])})
     return state
@@ -385,6 +396,7 @@ def decide(context_ok, now):
             context_ok["keyId"],
             body["principal"],
             body["operation"],
+            context,
             body["viaService"],
         ]
     )
